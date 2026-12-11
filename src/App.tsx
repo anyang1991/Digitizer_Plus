@@ -2,7 +2,8 @@
 // 设计理念受 Engauge Digitizer 启发（详见 app-meta.ts），实现为独立原创。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ImageCanvas from "./ImageCanvas";
 import UpdateButton from "./UpdateButton";
 import {
@@ -27,6 +28,10 @@ import {
 } from "./core";
 
 type ChartType = "xy" | "polar" | "ternary";
+type ImageDropEvent =
+  | { type: "enter" | "leave" }
+  | { type: "loaded"; image: ImageInfo }
+  | { type: "failed"; message: string };
 
 const MODES: { key: DigitizeMode; label: string; hint: string; hotkey: string; types: ChartType[] }[] = [
   { key: "select", label: "选择", hint: "浏览图像", hotkey: "V", types: ["xy", "polar", "ternary"] },
@@ -80,7 +85,7 @@ export default function App() {
 
   /* ---------------- 导入/导出 ---------------- */
 
-  const applyImage = (img: ImageInfo) => {
+  const applyImage = useCallback((img: ImageInfo) => {
     setImage(img);
     setChartType("xy");
     setXScale("linear");
@@ -92,7 +97,7 @@ export default function App() {
     setPoints([]);
     setPending(null);
     setStatus(`已导入 ${img.name} (${img.width}×${img.height}) — 选择图表类型后开始标定`);
-  };
+  }, []);
 
   const handleImport = async () => {
     try {
@@ -396,28 +401,28 @@ export default function App() {
   /* ---------------- 拖拽导入 ---------------- */
 
   const [dragOver, setDragOver] = useState(false);
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (!file) return;
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      let bin = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-      }
-      applyImage(
-        await invoke<ImageInfo>("validate_image", {
-          name: file.name,
-          mime: file.type || "image/png",
-          dataBase64: btoa(bin),
-        }),
-      );
-    } catch (err) {
-      setStatus(`导入失败: ${err}`);
-    }
-  };
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview().listen<ImageDropEvent>("image-drop", ({ payload }) => {
+      if (!active) return;
+      setDragOver(payload.type === "enter");
+      if (payload.type === "loaded") applyImage(payload.image);
+      if (payload.type === "failed") setStatus(`导入失败: ${payload.message}`);
+    }).then((stopListening) => {
+      if (active) unlisten = stopListening;
+      else stopListening();
+    }).catch((error) => {
+      if (active) setStatus(`无法启用拖拽导入: ${error}`);
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [applyImage]);
 
   const visibleModes = MODES.filter((m) => m.types.includes(chartType));
 
@@ -426,9 +431,6 @@ export default function App() {
       className={"flex h-screen flex-col bg-neutral-950 text-neutral-100 " + (dragOver ? "ring-2 ring-inset ring-sky-500" : "")}
       onKeyDown={onKey}
       tabIndex={-1}
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-      onDragLeave={(e) => { if (e.currentTarget === e.target) setDragOver(false); }}
-      onDrop={handleDrop}
     >
       {/* 顶栏 */}
       <header className="flex items-center gap-3 border-b border-neutral-800 px-4 py-2.5">

@@ -6,7 +6,12 @@ pub use calibration::{
     AxisScale, GraphPoint, PolarCalibration, ScreenPoint, TernaryCalibration, XyCalibration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::ImageFormat;
 use serde::Serialize;
+use std::io::Cursor;
+use std::path::Path;
+use tauri::{DragDropEvent, Emitter, EventTarget, WindowEvent};
 
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -23,59 +28,63 @@ fn app_version() -> String {
 #[tauri::command]
 fn import_image() -> Result<ImagePayload, String> {
     let path = rfd::FileDialog::new()
-        .add_filter("图片文件", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"])
+        .add_filter(
+            "图片文件",
+            &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+        )
         .set_title("导入图表图片")
         .pick_file()
         .ok_or("未选择文件")?;
-
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {}", e))?;
-    // 解码以校验格式有效性，并拿到原始尺寸
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片: {}", e))?;
-    let (w, h) = (img.width(), img.height());
-
-    use base64::Engine;
-    Ok(ImagePayload {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        mime: mime_guess::from_path(&path)
-            .first_or_octet_stream()
-            .to_string(),
-        width: w,
-        height: h,
-        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    })
+    read_image(&path)
 }
 
-#[derive(Serialize)]
+fn read_image(path: &Path) -> Result<ImagePayload, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {}", e))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    image_payload(name, bytes)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ImagePayload {
     name: String,
-    mime: String,
+    mime: &'static str,
     width: u32,
     height: u32,
     data_base64: String,
 }
 
-/// 校验前端拖拽传入的图片字节，返回统一 ImagePayload
-#[tauri::command]
-fn validate_image(
-    name: String,
-    mime: String,
-    data_base64: String,
-) -> Result<ImagePayload, String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&data_base64)
-        .map_err(|e| format!("base64 解码失败: {}", e))?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片: {}", e))?;
-    let (w, h) = (img.width(), img.height());
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ImageDropEvent {
+    Enter,
+    Leave,
+    Loaded { image: ImagePayload },
+    Failed { message: String },
+}
+
+fn image_payload(name: String, mut bytes: Vec<u8>) -> Result<ImagePayload, String> {
+    let mut format = image::guess_format(&bytes).map_err(|e| format!("无法解析图片: {}", e))?;
+    let img = image::load_from_memory_with_format(&bytes, format)
+        .map_err(|e| format!("无法解析图片: {}", e))?;
+    // Windows WebView 无法直接显示 TIFF，保留原尺寸并转为 PNG 供画布显示。
+    if format == ImageFormat::Tiff {
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png)
+            .map_err(|e| format!("无法转换 TIFF 图片: {}", e))?;
+        bytes = png.into_inner();
+        format = ImageFormat::Png;
+    }
+
     Ok(ImagePayload {
         name,
-        mime: if mime.is_empty() { "image/png".into() } else { mime },
-        width: w,
-        height: h,
-        data_base64: data_base64,
+        mime: format.to_mime_type(),
+        width: img.width(),
+        height: img.height(),
+        data_base64: STANDARD.encode(&bytes),
     })
 }
 
@@ -98,13 +107,57 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .on_window_event(|window, event| {
+            let WindowEvent::DragDrop(event) = event else {
+                return;
+            };
+            let payload = match event {
+                DragDropEvent::Enter { paths, .. } if !paths.is_empty() => ImageDropEvent::Enter,
+                DragDropEvent::Leave => ImageDropEvent::Leave,
+                DragDropEvent::Drop { paths, .. } => {
+                    match paths.first().map(|path| read_image(path)) {
+                        Some(Ok(image)) => ImageDropEvent::Loaded { image },
+                        Some(Err(message)) => ImageDropEvent::Failed { message },
+                        None => ImageDropEvent::Leave,
+                    }
+                }
+                _ => return,
+            };
+            let _ = window.emit_to(EventTarget::labeled(window.label()), "image-drop", payload);
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             app_version,
             import_image,
-            validate_image,
             export_csv_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_payload_matches_the_canvas_contract() {
+        let original = image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 0, 128]));
+        for format in [ImageFormat::Png, ImageFormat::Tiff] {
+            let mut input = Cursor::new(Vec::new());
+            original.write_to(&mut input, format).unwrap();
+            let name = format!("chart.{}", format.extensions_str()[0]);
+            let payload = image_payload(name.clone(), input.into_inner()).unwrap();
+            let json = serde_json::to_value(payload).unwrap();
+
+            assert_eq!(json["name"], name);
+            assert_eq!(json["mime"], "image/png");
+            assert_eq!(json["width"], 2);
+            assert_eq!(json["height"], 3);
+            let bytes = STANDARD
+                .decode(json["dataBase64"].as_str().unwrap())
+                .unwrap();
+            let rendered = image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
+            assert_eq!(rendered.into_rgba8(), original);
+        }
+    }
 }
